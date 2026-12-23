@@ -38,8 +38,7 @@ async function unwrap(w, secret) {
   if (!(w.iter >= 100000 && w.iter <= 5000000)) throw new Error('File backup tidak valid.');
   try { return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(w.iv) }, await kek(secret, unb64(w.salt), w.iter), unb64(w.ct))); } catch { return null; }
 }
-// Kunci tetap bisa dibungkus ulang saat ganti kata sandi, jadi disimpan extractable hanya di memori.
-const importKey = (raw) => crypto.subtle.importKey('raw', raw, 'AES-GCM', true, ['encrypt', 'decrypt']);
+const importKey = (raw) => crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
 const seal = async (obj, k) => { const iv = rnd(12); return { iv: b64(iv), ct: new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, enc.encode(JSON.stringify(obj)))) }; };
 const unseal = async (box, k) => JSON.parse(dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(box.iv) }, k, box.ct)));
 
@@ -50,11 +49,11 @@ const secretOf = (kind, s) => (kind === 'kode' ? 'kode:' + cleanCode(s) : 'sandi
 
 export const exists = async () => !!(await read('kunci'));
 
-export async function create(state, password, code) {
+export async function create(state, password, code, hint = '') {
   const raw = rnd(32); const k = await importKey(raw);
-  const keys = { sandi: await wrap(raw, secretOf('sandi', password)), kode: await wrap(raw, secretOf('kode', code)) };
+  const keys = { sandi: await wrap(raw, secretOf('sandi', password)), kode: await wrap(raw, secretOf('kode', code)), hint };
   const box = await seal(state, k);
-  await tx('readwrite', (s) => { s.put(keys, 'kunci'); s.put({ ...box, rev: 1 }, 'data'); });
+  await tx('readwrite', (s) => { s.put(keys, 'kunci'); s.put({ ...box, rev: 1 }, 'data'); s.delete('sesi'); });
   key = k; rev = 1;
 }
 /** kind: 'sandi' | 'kode'. Mengembalikan data, atau null bila salah. */
@@ -82,9 +81,22 @@ export function save(state) {
   };
   queue = queue.then(run, run); return queue;
 }
-export async function setSecret(kind, secret) {
-  const raw = new Uint8Array(await crypto.subtle.exportKey('raw', key)); const w = await wrap(raw, secretOf(kind, secret)); const keys = await read('kunci');
-  await tx('readwrite', (s) => { s.put({ ...keys, [kind]: w }, 'kunci'); });
+/** Ganti kata sandi / kode. `by` = rahasia yang berlaku sekarang; tanpa itu kunci tidak bisa dibungkus ulang. false bila salah. */
+export async function setSecret(kind, secret, by, hint) {
+  const keys = await read('kunci'); const raw = await unwrap(keys[by.kind], secretOf(by.kind, by.secret)); if (!raw) return false;
+  const w = await wrap(raw, secretOf(kind, secret)); await tx('readwrite', (s) => { s.put({ ...keys, [kind]: w, ...(hint === undefined ? {} : { hint }) }, 'kunci'); }); return true;
+}
+/** Petunjuk kata sandi: sengaja tidak terenkripsi karena harus terbaca sebelum aplikasi dibuka. */
+export const getHint = async () => (await read('kunci'))?.hint || '';
+export async function setHint(hint) { const keys = await read('kunci'); await tx('readwrite', (s) => { s.put({ ...keys, hint }, 'kunci'); }); }
+
+/* ---------- tetap masuk ----------
+   Kunci disimpan sebagai CryptoKey yang tidak bisa diekspor, sampai `until` (null = sampai keluar manual). */
+export async function remember(until) { const k = key; if (k) await tx('readwrite', (s) => { s.put({ key: k, until }, 'sesi'); }); }
+export const forget = () => tx('readwrite', (s) => { s.delete('sesi'); });
+export async function resume() {
+  const ses = await read('sesi'); if (!ses) return null; if (ses.until !== null && !(Date.now() < ses.until)) { await forget(); return null; }
+  const box = await read('data'); const state = await unseal(box, ses.key); key = ses.key; rev = box.rev; return { state, until: ses.until };
 }
 export async function wipe() { await tx('readwrite', (s) => { s.clear(); }); key = null; }
 
@@ -106,6 +118,6 @@ export async function openBackup(f, kind, secret) {
 /** Pasang backup di HP baru: kata sandi dan kode pemulihan ikut dari backup. */
 export async function adopt(opened) {
   const k = await importKey(opened.raw); const box = await seal(opened.state, k);
-  await tx('readwrite', (s) => { s.put(opened.keys, 'kunci'); s.put({ ...box, rev: 1 }, 'data'); });
+  await tx('readwrite', (s) => { s.put(opened.keys, 'kunci'); s.put({ ...box, rev: 1 }, 'data'); s.delete('sesi'); });
   key = k; rev = 1;
 }

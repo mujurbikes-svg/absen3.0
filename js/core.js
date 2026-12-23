@@ -36,10 +36,11 @@ export function paydayIn(payday, ym) {
 }
 const shiftMonth = (ym, n) => { const [y, m] = ym.split('-').map(Number); const t = y * 12 + m - 1 + n; return `${Math.floor(t / 12)}-${pad(t % 12 + 1)}`; };
 export { shiftMonth };
-/** Periode gaji yang ditutup pada gajian terakhir (sampai hari ini): gajian sebelumnya s/d sehari sebelum gajian terakhir. */
-export function payPeriod(payday, now) {
+/** Periode gaji: back 0 = yang ditutup pada gajian terakhir, 1 = sebelumnya, dst., -1 = yang sedang berjalan. */
+export function payPeriod(payday, now, back = 0) {
   let ym = now.slice(0, 7);
   if (paydayIn(payday, ym) > now) ym = shiftMonth(ym, -1);
+  ym = shiftMonth(ym, -back);
   return { from: paydayIn(payday, shiftMonth(ym, -1)), to: addDays(paydayIn(payday, ym), -1) };
 }
 
@@ -47,8 +48,8 @@ export function payPeriod(payday, now) {
 export const emptyState = () => ({ v: 1, employees: [], shifts: [], closures: [], attendance: [], overtime: [], freeSaved: [], imports: [], settings: { lockMin: 5, theme: 'auto' }, lastBackup: null, createdAt: new Date().toISOString() });
 
 export function buildIndex(st) {
-  const ix = { emp: new Map(), shift: new Map(), att: new Map(), byDate: new Map(), jamDone: new Set(), free: new Set(st.freeSaved), closed: new Map(), ot: new Map() };
-  st.employees.forEach((e) => ix.emp.set(e.id, e));
+  const ix = { emp: new Map(), shift: new Map(), att: new Map(), byDate: new Map(), jamDone: new Set(), free: new Set(st.freeSaved), closed: new Map(), ot: new Map(), merged: new Map() };
+  st.employees.forEach((e) => { ix.emp.set(e.id, e); (e.mergedIds || []).forEach((id) => ix.merged.set(id, e.id)); });
   st.shifts.forEach((s) => ix.shift.set(s.id, s));
   st.closures.forEach((c) => ix.closed.set(c.date, c));
   st.attendance.forEach((a) => {
@@ -169,9 +170,24 @@ function distance(a, b) {
   }
   return p[b.length];
 }
+/** Cari pegawai dari nama yang tertulis: nama asli dulu, lalu nama lain (alias). */
+export const findByName = (name, emps) => { const n = norm(name); return emps.find((e) => norm(e.name) === n) || emps.find((e) => (e.aliases || []).some((a) => norm(a) === n)) || null; };
+/** Gabungkan pegawai `from` ke `to` (orang yang sama tercatat dua kali). Bila satu tanggal ada di keduanya, catatan `to` yang dipakai. */
+export function mergeEmployees(st, toId, fromId, now) {
+  const to = st.employees.find((e) => e.id === toId); const from = st.employees.find((e) => e.id === fromId);
+  const openMode = (e) => e.periods.find((p) => !p.to)?.mode; const open = openMode(to) || openMode(from); const last = (e) => e.periods.reduce((m, p) => ((p.to || '9') > m ? p.to || '9' : m), '');
+  const all = [...to.periods, ...from.periods]; const start = all.reduce((m, p) => (p.from < m ? p.from : m), now); const end = all.reduce((m, p) => { const x = p.to && p.to > p.from ? p.to : p.from; return x > m ? x : m; }, now); const runs = [];
+  for (const d of range(start, end)) { const m = modeAt(to, d) || modeAt(from, d); const r = runs.at(-1); if (!m) continue; if (r && r.mode === m && addDays(r.to, 1) === d) r.to = d; else runs.push({ from: d, to: d, mode: m }); }
+  if (open && runs.length) runs.at(-1).to = null;
+  to.status = open ? 'aktif' : last(from) > last(to) ? from.status : to.status; to.periods = runs; to.payday ??= from.payday;
+  to.aliases = [...new Map([...(to.aliases || []), from.name, ...(from.aliases || [])].filter((a) => norm(a) !== norm(to.name)).map((a) => [norm(a), a])).values()];
+  to.mergedIds = [...(to.mergedIds || []), from.id, ...(from.mergedIds || [])];
+  for (const k of ['attendance', 'overtime']) { const has = new Set(st[k].filter((x) => x.emp === toId).map((x) => x.date)); st[k] = st[k].filter((x) => x.emp !== fromId || !has.has(x.date)); st[k].forEach((x) => { if (x.emp === fromId) x.emp = toId; }); }
+  st.employees = st.employees.filter((e) => e.id !== fromId);
+}
 export function suggestName(name, emps) {
   const n = norm(name); let best = null; let bd = Infinity;
-  for (const e of emps) { const d = distance(n, norm(e.name)); if (d < bd) { bd = d; best = e; } }
+  for (const e of emps) { const d = Math.min(...[e.name, ...(e.aliases || [])].map((x) => distance(n, norm(x)))); if (d < bd) { bd = d; best = e; } }
   return best && bd <= Math.max(1, Math.floor(n.length / 3)) ? best : null;
 }
 function parseTime(s) {
@@ -215,7 +231,7 @@ export function checkPaste(text, { date, shiftId, dup, alias = {} }, st, ix) {
     const err = (m) => { row.state = 'error'; row.error = m; };
     if (p.error) return err(p.error);
     row.key = norm(p.name);
-    row.emp = st.employees.find((e) => norm(e.name) === row.key) || ix.emp.get(alias[row.key]) || null;
+    row.emp = findByName(p.name, st.employees) || ix.emp.get(alias[row.key]) || null; row.picked = !!row.emp && !findByName(p.name, st.employees);
     if (!row.emp) { row.unknown = true; row.suggest = suggestName(p.name, st.employees.filter((e) => modeAt(e, date))); return err(`Nama "${p.name}" tidak ada`); }
     const mode = modeAt(row.emp, date);
     if (!mode) return err(`${row.emp.name} tidak aktif pada tanggal ini`);
@@ -278,7 +294,9 @@ export function readLegacy(text) {
   };
 }
 /** Ringkasan sebelum impor: apa yang baru, apa yang janggal, siapa yang perlu dipilih statusnya. */
-export function planLegacy(leg, st, ix) {
+export function planLegacy(leg0, st, ix) {
+  const mapId = (id) => ix.merged.get(id) || id; const once = (arr) => { const seen = new Set(); return arr.map((x) => (mapId(x.emp) === x.emp ? x : { ...x, emp: mapId(x.emp) })).filter((x) => { const k = x.emp + '|' + x.date; if (seen.has(k)) return false; seen.add(k); return true; }); };
+  const leg = { ...leg0, pegawai: leg0.pegawai.filter((p) => !ix.merged.has(p.id)), absen: once(leg0.absen), lembur: once(leg0.lembur) };
   const span = new Map();
   leg.absen.forEach((a) => { const s = span.get(a.emp) || { first: a.date, last: a.date, n: 0 }; s.first = a.date < s.first ? a.date : s.first; s.last = a.date > s.last ? a.date : s.last; s.n++; span.set(a.emp, s); });
   leg.lembur.forEach((l) => { if (!span.has(l.emp)) span.set(l.emp, { first: l.date, last: l.date, n: 0 }); });
