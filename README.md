@@ -27,6 +27,10 @@ Aplikasi absensi pegawai untuk satu HP Android. Jalan offline, data tersimpan te
 - Toko tutup = hadir, tanpa telat. Pulang awal = tetap hadir.
 - Tanggal yang belum diinput sama sekali, hari ini, dan hari di luar masa pencatatan pegawai tidak dihitung izin/bolos.
 
+## Kata sandi
+
+Diminta setiap 30 hari atau setelah keluar (Atur → Minta kata sandi). Di antaranya, keamanan bergantung pada kunci layar HP.
+
 ## Memperbarui
 
 Setiap ada file yang berubah, naikkan `VERSI` di `sw.js`. HP menampilkan tombol *Perbarui* saat aplikasi dibuka dengan internet.
